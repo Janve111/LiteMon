@@ -1,0 +1,35 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build LiteMon.app
+        run: |
+          chmod +x build.sh
+          ./build.sh
+          ditto -c -k --keepParent LiteMon.app LiteMon-macOS-arm64.zip
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteMon-macOS-arm64
+          path: LiteMon-macOS-arm64.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: LiteMon-macOS-arm64.zip
+          generate_release_notes: true

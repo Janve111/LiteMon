@@ -1,0 +1,10 @@
+# Build outputs
+LiteMon.app/
+build/
+build_icon/
+build_icon_gen
+refresh_icon
+
+# macOS Finder metadata
+.DS_Store
+Icon?
