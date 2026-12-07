@@ -1,9 +1,14 @@
 # Build outputs
 LiteMon.app/
+*.dmg
+*.zip
 build/
+build_dmg_stage/
 build_icon/
 build_icon_gen
+build_promo_gen
 refresh_icon
+Promo/
 
 # macOS Finder metadata
 .DS_Store

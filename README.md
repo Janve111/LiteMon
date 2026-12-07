@@ -33,20 +33,24 @@
 - **系统**：macOS 13.0 (Ventura) 或更高版本
 - **编译环境**：Xcode Command Line Tools（`xcode-select --install`）
 
-## 🚀 编译与安装 | Build & Install
+## 🚀 安装与编译 | Install & Build
 
+### 方式一：直接下载 `.dmg` 安装包（推荐）
+前往仓库右侧 [**Releases 页面**](https://github.com/Janve111/LiteMon/releases) 下载最新的 `LiteMon-macOS-arm64.dmg`，双击打开后将 `LiteMon` 拖入 `Applications`（应用程序）文件夹即可。
+
+### 方式二：从源码一键编译
 ```zsh
 git clone https://github.com/Janve111/LiteMon.git
 cd LiteMon
 chmod +x build.sh
 ./build.sh
 
-# 安装到「应用程序」目录并启动
+# 安装到「应用程序」目录并启动（或执行 ./package_dmg.sh 生成 .dmg 安装镜像）
 cp -R LiteMon.app /Applications/
 open /Applications/LiteMon.app
 ```
 
-> **提示（Gatekeeper 说明）**：如果你直接下载的是预编译好的 `LiteMon.app` 压缩包（未经付费 Apple Developer ID 公证），首次打开若提示“无法验证开发者”，可在终端执行以下命令解除下载隔离属性后再打开：
+> **提示（Gatekeeper 说明）**：如果直接从 Releases 下载 `.dmg` 安装（未经付费 Apple Developer ID 公证），首次打开若提示“无法验证开发者”或“已损坏”，在终端执行以下一行命令解除下载隔离属性后即可正常打开：
 > ```zsh
 > xattr -cr /Applications/LiteMon.app
 > ```
