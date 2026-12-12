@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'Optional release tag to publish (e.g. v1.0.0)'
         required: false
-        default: 'v1.0.0'
+        default: 'v1.1.0'
   push:
     branches: [ main ]
     tags: [ 'v*' ]
@@ -15,11 +15,14 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Test system battery history parsing
+        run: ./Tests/run.sh
 
       - name: Build LiteMon.app and Package DMG
         run: |
@@ -40,9 +43,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: LiteMon ${{ github.ref_name }}
           files: |
             LiteMon-macOS-arm64.dmg
             LiteMon-macOS-arm64.zip
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true
 
       - name: Publish GitHub Release (Manual Dispatch)
@@ -50,7 +55,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag }}
+          name: LiteMon ${{ inputs.release_tag }}
           files: |
             LiteMon-macOS-arm64.dmg
             LiteMon-macOS-arm64.zip
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true

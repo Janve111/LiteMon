@@ -11,12 +11,12 @@ BUILD_TMP="build"
 mkdir -p "$MACOS_DIR" "$RES_DIR" "$BUILD_TMP"
 
 echo "[1/3] Compiling C hardware sensor core (-Os)..."
-clang -Os -Wall -Wextra \
+clang -Os -Wall -Wextra -target arm64-apple-macos13.0 \
     -c Sources/Sensors.c \
     -o "$BUILD_TMP/Sensors.o"
 
 echo "[2/3] Compiling AppKit UI & linking LiteMon (-Osize)..."
-swiftc -Osize -whole-module-optimization \
+swiftc -Osize -whole-module-optimization -target arm64-apple-macos13.0 \
     -import-objc-header Sources/Bridge.h \
     Sources/main.swift Sources/SystemBatteryHistory.swift \
     "$BUILD_TMP/Sensors.o" \
