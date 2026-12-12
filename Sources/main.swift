@@ -12,25 +12,36 @@ final class FlippedView: NSView {
 final class MetricCardView: NSView {
     var title: String = ""
     var actionHint: String? = nil
+    var secondaryActionHint: String? = nil
     var primaryValue: String = ""
     var subtitle: String = ""
     var progress: Double = 0.0
     var accentColor: NSColor = .systemBlue
     var onClick: (() -> Void)? = nil
+    var onSecondaryClick: (() -> Void)? = nil
+    var separatesActions = false
+    private var secondaryHitRect: NSRect = .zero
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        if onClick != nil {
+        if onClick != nil || onSecondaryClick != nil {
             addCursorRect(bounds, cursor: .pointingHand)
         }
     }
 
     override func mouseUp(with event: NSEvent) {
-        if let onClick = onClick, bounds.contains(convert(event.locationInWindow, from: nil)) {
-            onClick()
-        } else {
-            super.mouseUp(with: event)
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            if secondaryActionHint != nil, let onSec = onSecondaryClick, secondaryHitRect.contains(pt) {
+                onSec()
+                return
+            }
+            if let onClick = onClick {
+                onClick()
+                return
+            }
         }
+        super.mouseUp(with: event)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -44,15 +55,30 @@ final class MetricCardView: NSView {
         ]
         let titleStr = title as NSString
         let titleSz = titleStr.size(withAttributes: titleAttrs)
-        titleStr.draw(at: NSPoint(x: padX, y: 41), withAttributes: titleAttrs)
+        titleStr.draw(at: NSPoint(x: padX, y: separatesActions ? 62 : 41), withAttributes: titleAttrs)
 
-        // Optional interactive action badge next to title (e.g. "▾ 软件占用")
+        // Optional interactive action badges next to title
+        var nextBadgeX = separatesActions ? padX : padX + titleSz.width + 8.0
         if let hint = actionHint {
             let hintAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
                 .foregroundColor: NSColor.controlAccentColor
             ]
-            (hint as NSString).draw(at: NSPoint(x: padX + titleSz.width + 8.0, y: 42.5), withAttributes: hintAttrs)
+            let hSz = (hint as NSString).size(withAttributes: hintAttrs)
+            (hint as NSString).draw(at: NSPoint(x: nextBadgeX, y: 42.5), withAttributes: hintAttrs)
+            nextBadgeX += hSz.width + 9.0
+        }
+
+        if let secHint = secondaryActionHint {
+            let secAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+                .foregroundColor: NSColor.secondaryLabelColor
+            ]
+            let sSz = (secHint as NSString).size(withAttributes: secAttrs)
+            (secHint as NSString).draw(at: NSPoint(x: nextBadgeX, y: 42.5), withAttributes: secAttrs)
+            secondaryHitRect = NSRect(x: nextBadgeX - 4.0, y: 36.0, width: sSz.width + 8.0, height: 24.0)
+        } else {
+            secondaryHitRect = .zero
         }
 
         // 2. Primary Value (Top-Right, 14pt Bold Monospaced)
@@ -62,7 +88,7 @@ final class MetricCardView: NSView {
         ]
         let valSize = (primaryValue as NSString).size(withAttributes: valAttrs)
         (primaryValue as NSString).draw(
-            at: NSPoint(x: bounds.width - padX - valSize.width, y: 41),
+            at: NSPoint(x: bounds.width - padX - valSize.width, y: separatesActions ? 62 : 41),
             withAttributes: valAttrs
         )
 
@@ -105,7 +131,7 @@ final class RAMAppListDocumentView: NSView {
     var apps: [AppRAMDisplayItem] = [] {
         didSet {
             let rowH: CGFloat = 25.0
-            let h = max(148.0, CGFloat(apps.count) * rowH + 6.0)
+            let h = max(130.0, CGFloat(apps.count) * rowH + 6.0)
             if abs(frame.height - h) > 0.5 {
                 frame.size.height = h
             }
@@ -823,13 +849,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // Collapsible Per-App RAM List under RAM Card
     private var ramAppsScroll: NSScrollView!
-    private let ramAppsDoc = RAMAppListDocumentView(frame: NSRect(x: 0, y: 0, width: 360, height: 154))
+    private let ramAppsDoc = RAMAppListDocumentView(frame: NSRect(x: 0, y: 0, width: 360, height: 130))
     private var sepRAMApps: NSBox!
 
-    // Lower section container (ROM + Temp + Settings) so collapsing/expanding shifts smoothly
+    // Lower section container (ROM + Temp + Power/ScreenTime + Settings)
     private let bottomContainer = FlippedView()
-    private let romView  = MetricCardView()
-    private let tempView = MetricCardView()
+    private let romView   = MetricCardView()
+    private let tempView  = MetricCardView()
+    private let powerView = MetricCardView()
 
     // Cached app localized name & 16x16 icon
     private var appMetaCache: [String: (name: String, icon: NSImage)] = [:]
@@ -843,6 +870,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var chkRAM: PillToggleButton!
     private var chkROM: PillToggleButton!
     private var chkTemp: PillToggleButton!
+    private var chkPower: PillToggleButton!
 
     private var segMode: PillSegmentedControl!
     private var segLayout: PillSegmentedControl!
@@ -856,6 +884,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var isScreenAsleep = false
     private var tickCounter = 0
 
+    private var powerStats: PowerStats!
+
     private var diskTotalBytes: UInt64 = 0
     private var diskAvailBytes: UInt64 = 0
 
@@ -865,6 +895,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var showRAM: Bool        { didSet { defaults.set(showRAM, forKey: "showRAM"); refreshNow() } }
     private var showROM: Bool        { didSet { defaults.set(showROM, forKey: "showROM"); refreshNow() } }
     private var showTemp: Bool       { didSet { defaults.set(showTemp, forKey: "showTemp"); refreshNow() } }
+    private var showPower: Bool      { didSet { defaults.set(showPower, forKey: "showPower"); refreshNow() } }
+    private var showSessionPower: Bool {
+        didSet {
+            defaults.set(showSessionPower, forKey: "showSessionPower")
+            powerView.actionHint = showSessionPower ? "⇄ 计次" : "⇄ 今日"
+            refreshNow()
+        }
+    }
     private var graphMode: GraphMode { didSet { defaults.set(graphMode.rawValue, forKey: "graphMode"); refreshNow() } }
     private var showPercent: Bool    { didSet { defaults.set(showPercent, forKey: "showPercent"); refreshNow() } }
     private var compactRows: Bool    { didSet { defaults.set(compactRows, forKey: "compactRows"); refreshNow() } }
@@ -889,6 +927,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "showRAM": true,
             "showROM": false,
             "showTemp": true,
+            "showPower": false,
+            "showSessionPower": false,
             "graphMode": GraphMode.bar.rawValue,
             "showPercent": true,
             "compactRows": false,
@@ -896,19 +936,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "expandRAMApps": true,
             "intervalSec": 2.0
         ])
-        showCPU       = defaults.bool(forKey: "showCPU")
-        showGPU       = defaults.bool(forKey: "showGPU")
-        showRAM       = defaults.bool(forKey: "showRAM")
-        showROM       = defaults.bool(forKey: "showROM")
-        showTemp      = defaults.bool(forKey: "showTemp")
-        graphMode     = GraphMode(rawValue: defaults.integer(forKey: "graphMode")) ?? .bar
-        showPercent   = defaults.bool(forKey: "showPercent")
-        compactRows   = defaults.bool(forKey: "compactRows")
-        coloredGraph  = defaults.bool(forKey: "coloredGraph")
-        expandRAMApps = defaults.bool(forKey: "expandRAMApps")
+        showCPU          = defaults.bool(forKey: "showCPU")
+        showGPU          = defaults.bool(forKey: "showGPU")
+        showRAM          = defaults.bool(forKey: "showRAM")
+        showROM          = defaults.bool(forKey: "showROM")
+        showTemp         = defaults.bool(forKey: "showTemp")
+        showPower        = defaults.bool(forKey: "showPower")
+        showSessionPower = defaults.bool(forKey: "showSessionPower")
+        graphMode        = GraphMode(rawValue: defaults.integer(forKey: "graphMode")) ?? .bar
+        showPercent      = defaults.bool(forKey: "showPercent")
+        compactRows      = defaults.bool(forKey: "compactRows")
+        coloredGraph     = defaults.bool(forKey: "coloredGraph")
+        expandRAMApps    = defaults.bool(forKey: "expandRAMApps")
         let savedInterval = defaults.double(forKey: "intervalSec")
         intervalSec = (savedInterval >= 1.0) ? savedInterval : 2.0
         super.init()
+        powerStats = PowerStats(defaults: defaults)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -929,10 +972,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         setupPopover()
+        isScreenAsleep = !Self.hasAwakeDisplay()
 
         let wsnc = NSWorkspace.shared.notificationCenter
         wsnc.addObserver(self, selector: #selector(onScreensSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(onScreensWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(onScreensSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(onScreensWake), name: NSWorkspace.didWakeNotification, object: nil)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self = self else { return }
@@ -954,21 +1000,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        flushScreenOnDelta(with: nil)
+        savePowerStats()
         removeGlobalClickMonitor()
         timer?.invalidate()
         sensors_cleanup()
     }
 
+    private static func hasAwakeDisplay() -> Bool {
+        var displays = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(displays.count), &displays, &count) == .success else {
+            return false
+        }
+        return displays.prefix(Int(count)).contains { CGDisplayIsAsleep($0) == 0 }
+    }
+
     @objc private func onScreensSleep() {
+        guard !isScreenAsleep else { return }
+        flushScreenOnDelta(with: nil)
         isScreenAsleep = true
+        powerStats.breakInterval()
+        savePowerStats()
         timer?.invalidate()
         timer = nil
     }
 
     @objc private func onScreensWake() {
+        // A system dark wake does not necessarily wake any display.
+        guard isScreenAsleep, Self.hasAwakeDisplay() else { return }
         isScreenAsleep = false
+        powerStats.breakInterval()
         refreshNow()
         restartTimer()
+    }
+
+    // MARK: - Screen-On Time & Battery/Energy Persistence
+
+    private func savePowerStats() {
+        powerStats.save(to: defaults)
+    }
+
+    private func flushScreenOnDelta(with snap: SystemSnapshot?) {
+        let sample = snap.map {
+            PowerSample(onBattery: $0.hasBattery && !$0.isExternalPower && !$0.isCharging,
+                        percent: Int($0.batteryPercent), currentMAh: Int($0.rawCurrentmAh),
+                        fullMAh: Int($0.rawMaxmAh), watts: $0.systemPowerWatts)
+        }
+        powerStats.record(sample, now: Date(), uptime: ProcessInfo.processInfo.systemUptime,
+                          screenOn: !isScreenAsleep, maxGap: max(8, intervalSec * 3.5))
+    }
+
+    private func resetCurrentPowerScope() {
+        refreshNow()
+        powerStats.reset(session: showSessionPower)
+        savePowerStats()
+        refreshNow()
+    }
+
+    private static func formatScreenDuration(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total < 60 {
+            return "\(total)s"
+        }
+        let mins = total / 60
+        if mins < 60 {
+            return "\(mins)m"
+        }
+        let hrs = mins / 60
+        let remMins = mins % 60
+        return "\(hrs)h \(remMins)m"
+    }
+
+    private static func formatCompactScreenDuration(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total < 60 { return "\(total)s" }
+        let mins = total / 60
+        if mins < 60 { return "\(mins)m" }
+        return String(format: "%.1fh", Double(total) / 3600.0)
     }
 
     // MARK: - Popover Construction
@@ -1036,8 +1145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         sepRAM = makeSeparator(y: 235, width: w, inset: 14)
         popoverRoot.addSubview(sepRAM)
 
-        // Expandable Per-App RAM Scroll View (6 visible rows, scrollable up to Top 20)
-        ramAppsScroll = NSScrollView(frame: NSRect(x: 0, y: 236, width: w, height: 154))
+        // Expandable Per-App RAM Scroll View (5+ visible rows, scrollable up to Top 20)
+        ramAppsScroll = NSScrollView(frame: NSRect(x: 0, y: 236, width: w, height: 130))
         ramAppsScroll.drawsBackground = false
         ramAppsScroll.borderType = .noBorder
         ramAppsScroll.hasVerticalScroller = true
@@ -1046,11 +1155,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ramAppsScroll.documentView = ramAppsDoc
         popoverRoot.addSubview(ramAppsScroll)
 
-        sepRAMApps = makeSeparator(y: 390, width: w, inset: 14)
+        sepRAMApps = makeSeparator(y: 366, width: w, inset: 14)
         popoverRoot.addSubview(sepRAMApps)
 
-        // Bottom Container: ROM Card + Temp Card + Settings (height = 322)
-        let bottomH: CGFloat = 322
+        // Bottom Container: ROM Card + Temp Card + Power/ScreenTime Card + Settings (height = 422)
+        let bottomH: CGFloat = 422
         bottomContainer.frame = NSRect(x: 0, y: 236, width: w, height: bottomH)
         popoverRoot.addSubview(bottomContainer)
 
@@ -1062,44 +1171,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         bottomContainer.addSubview(tempView)
         bottomContainer.addSubview(makeSeparator(y: 131, width: w, inset: 14))
 
-        // Settings inside bottomContainer (y offset relative to bottomContainer)
-        bottomContainer.addSubview(makeLabel("状态栏显示内容", frame: NSRect(x: 16, y: 140, width: 110, height: 18), size: 12.0, weight: .semibold, color: .secondaryLabelColor))
+        powerView.frame = NSRect(x: 0, y: 132, width: w, height: 86)
+        powerView.separatesActions = true
+        powerView.actionHint = showSessionPower ? "⇄ 计次" : "⇄ 今日"
+        powerView.secondaryActionHint = "↺ 重置"
+        powerView.onClick = { [weak self] in
+            self?.showSessionPower.toggle()
+        }
+        powerView.onSecondaryClick = { [weak self] in
+            self?.resetCurrentPowerScope()
+        }
+        bottomContainer.addSubview(powerView)
+        bottomContainer.addSubview(makeSeparator(y: 218, width: w, inset: 14))
 
-        tipLabel = makeLabel("", frame: NSRect(x: 126, y: 140, width: 218, height: 18), size: 11.0, weight: .medium, color: .systemOrange)
+        // Settings inside bottomContainer (y offset relative to bottomContainer)
+        bottomContainer.addSubview(makeLabel("状态栏显示内容", frame: NSRect(x: 16, y: 227, width: 110, height: 18), size: 12.0, weight: .semibold, color: .secondaryLabelColor))
+
+        tipLabel = makeLabel("", frame: NSRect(x: 126, y: 227, width: 218, height: 18), size: 11.0, weight: .medium, color: .systemOrange)
         tipLabel.alignment = .right
         bottomContainer.addSubview(tipLabel)
 
-        chkCPU  = PillToggleButton(title: "CPU",  frame: NSRect(x: 16,  y: 162, width: 60, height: 25), target: self, action: #selector(onToggleCPU))
-        chkGPU  = PillToggleButton(title: "GPU",  frame: NSRect(x: 83,  y: 162, width: 60, height: 25), target: self, action: #selector(onToggleGPU))
-        chkRAM  = PillToggleButton(title: "RAM",  frame: NSRect(x: 150, y: 162, width: 60, height: 25), target: self, action: #selector(onToggleRAM))
-        chkROM  = PillToggleButton(title: "ROM",  frame: NSRect(x: 217, y: 162, width: 60, height: 25), target: self, action: #selector(onToggleROM))
-        chkTemp = PillToggleButton(title: "温度", frame: NSRect(x: 284, y: 162, width: 60, height: 25), target: self, action: #selector(onToggleTemp))
-        for c in [chkCPU!, chkGPU!, chkRAM!, chkROM!, chkTemp!] { bottomContainer.addSubview(c) }
+        chkCPU   = PillToggleButton(title: "CPU",  frame: NSRect(x: 16.0,  y: 249, width: 50, height: 25), target: self, action: #selector(onToggleCPU))
+        chkGPU   = PillToggleButton(title: "GPU",  frame: NSRect(x: 71.6,  y: 249, width: 50, height: 25), target: self, action: #selector(onToggleGPU))
+        chkRAM   = PillToggleButton(title: "RAM",  frame: NSRect(x: 127.2, y: 249, width: 50, height: 25), target: self, action: #selector(onToggleRAM))
+        chkROM   = PillToggleButton(title: "ROM",  frame: NSRect(x: 182.8, y: 249, width: 50, height: 25), target: self, action: #selector(onToggleROM))
+        chkTemp  = PillToggleButton(title: "温度", frame: NSRect(x: 238.4, y: 249, width: 50, height: 25), target: self, action: #selector(onToggleTemp))
+        chkPower = PillToggleButton(title: "续航", frame: NSRect(x: 294.0, y: 249, width: 50, height: 25), target: self, action: #selector(onTogglePower))
+        for c in [chkCPU!, chkGPU!, chkRAM!, chkROM!, chkTemp!, chkPower!] { bottomContainer.addSubview(c) }
 
-        bottomContainer.addSubview(makeLabel("图形样式", frame: NSRect(x: 16, y: 199, width: 64, height: 20)))
-        segMode = PillSegmentedControl(labels: ["柱形图", "圆环图", "纯文字"], frame: NSRect(x: 84, y: 196, width: 260, height: 26), target: self, action: #selector(onChangeMode))
+        bottomContainer.addSubview(makeLabel("图形样式", frame: NSRect(x: 16, y: 286, width: 64, height: 20)))
+        segMode = PillSegmentedControl(labels: ["柱形图", "圆环图", "纯文字"], frame: NSRect(x: 84, y: 283, width: 260, height: 26), target: self, action: #selector(onChangeMode))
         bottomContainer.addSubview(segMode)
 
-        bottomContainer.addSubview(makeLabel("排版尺寸", frame: NSRect(x: 16, y: 232, width: 64, height: 20)))
-        segLayout = PillSegmentedControl(labels: ["单排大尺寸", "双排紧凑 (防刘海)"], frame: NSRect(x: 84, y: 229, width: 260, height: 26), target: self, action: #selector(onChangeLayout))
+        bottomContainer.addSubview(makeLabel("排版尺寸", frame: NSRect(x: 16, y: 319, width: 64, height: 20)))
+        segLayout = PillSegmentedControl(labels: ["单排大尺寸", "双排紧凑 (防刘海)"], frame: NSRect(x: 84, y: 316, width: 260, height: 26), target: self, action: #selector(onChangeLayout))
         bottomContainer.addSubview(segLayout)
 
-        chkPercent = AppleSlideSwitch(title: "同时显示百分比", frame: NSRect(x: 16,  y: 263, width: 164, height: 22), target: self, action: #selector(onTogglePercent))
-        chkColor   = AppleSlideSwitch(title: "彩色负载变色",   frame: NSRect(x: 194, y: 263, width: 150, height: 22), target: self, action: #selector(onToggleColor))
+        chkPercent = AppleSlideSwitch(title: "同时显示百分比", frame: NSRect(x: 16,  y: 350, width: 164, height: 22), target: self, action: #selector(onTogglePercent))
+        chkColor   = AppleSlideSwitch(title: "彩色负载变色",   frame: NSRect(x: 194, y: 350, width: 150, height: 22), target: self, action: #selector(onToggleColor))
         bottomContainer.addSubview(chkPercent)
         bottomContainer.addSubview(chkColor)
 
-        bottomContainer.addSubview(makeSeparator(y: 293, width: w, inset: 16))
+        bottomContainer.addSubview(makeSeparator(y: 380, width: w, inset: 16))
 
-        bottomContainer.addSubview(makeLabel("刷新", frame: NSRect(x: 16, y: 304, width: 34, height: 20), size: 12.0, weight: .regular, color: .secondaryLabelColor))
-        segRate = PillSegmentedControl(labels: ["1秒", "2秒", "5秒"], frame: NSRect(x: 48, y: 301, width: 120, height: 24), target: self, action: #selector(onChangeRate))
+        bottomContainer.addSubview(makeLabel("刷新", frame: NSRect(x: 16, y: 391, width: 34, height: 20), size: 12.0, weight: .regular, color: .secondaryLabelColor))
+        segRate = PillSegmentedControl(labels: ["1秒", "2秒", "5秒"], frame: NSRect(x: 48, y: 388, width: 120, height: 24), target: self, action: #selector(onChangeRate))
         bottomContainer.addSubview(segRate)
 
-        chkLogin = AppleSlideSwitch(title: "开机自启", frame: NSRect(x: 178, y: 302, width: 98, height: 22), target: self, action: #selector(onToggleLogin))
+        chkLogin = AppleSlideSwitch(title: "开机自启", frame: NSRect(x: 178, y: 389, width: 98, height: 22), target: self, action: #selector(onToggleLogin))
         bottomContainer.addSubview(chkLogin)
 
         let btnQuit = NSButton(title: "退出", target: self, action: #selector(quitApp))
-        btnQuit.frame = NSRect(x: w - 70, y: 300, width: 56, height: 26)
+        btnQuit.frame = NSRect(x: w - 70, y: 387, width: 56, height: 26)
         btnQuit.bezelStyle = .rounded
         btnQuit.font = NSFont.systemFont(ofSize: 12.0, weight: .medium)
         bottomContainer.addSubview(btnQuit)
@@ -1117,13 +1240,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func layoutPopoverSections() {
         let w: CGFloat = 360
-        let bottomH: CGFloat = 335
+        let bottomH: CGFloat = 422
         bottomContainer.frame.size = NSSize(width: w, height: bottomH)
         if expandRAMApps {
             ramAppsScroll.isHidden = false
             sepRAMApps.isHidden = false
-            bottomContainer.frame.origin.y = 391
-            let totalH: CGFloat = 391 + bottomH
+            bottomContainer.frame.origin.y = 367
+            let totalH: CGFloat = 367 + bottomH
             popoverRoot.frame.size = NSSize(width: w, height: totalH)
             popover.contentSize = NSSize(width: w, height: totalH)
         } else {
@@ -1137,11 +1260,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func syncControls() {
-        chkCPU.isOn  = showCPU
-        chkGPU.isOn  = showGPU
-        chkRAM.isOn  = showRAM
-        chkROM.isOn  = showROM
-        chkTemp.isOn = showTemp
+        chkCPU.isOn   = showCPU
+        chkGPU.isOn   = showGPU
+        chkRAM.isOn   = showRAM
+        chkROM.isOn   = showROM
+        chkTemp.isOn  = showTemp
+        chkPower.isOn = showPower
 
         segMode.selectedSegment = graphMode.rawValue
         segLayout.selectedSegment = compactRows ? 1 : 0
@@ -1186,6 +1310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        savePowerStats()
         removeGlobalClickMonitor()
     }
 
@@ -1215,6 +1340,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             pollDiskSpace()
         }
         refreshNow()
+        if tickCounter % 30 == 0 {
+            savePowerStats()
+        }
     }
 
     private func pollDiskSpace() {
@@ -1316,6 +1444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let needGPU  = isOpen || showGPU
             let needTemp = isOpen || showTemp
             sensors_poll(&snap, needGPU, needTemp)
+            flushScreenOnDelta(with: snap)
 
             updateStatusBar(with: snap)
 
@@ -1399,6 +1528,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 ratio: norm,
                 color: tCol
             ))
+        }
+        if showPower {
+            let activeSec = showSessionPower ? powerStats.session.screenOnSeconds : powerStats.today.screenOnSeconds
+            let activePct = showSessionPower ? powerStats.session.usedPercent : powerStats.today.usedPercent
+            let durShort  = Self.formatCompactScreenDuration(activeSec)
+            let bPct      = snap.hasBattery ? snap.batteryPercent : 100
+            let bCol: NSColor = (!snap.isCharging && bPct < 15)
+                ? NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1.0)
+                : ((!snap.isCharging && bPct < 25)
+                    ? NSColor(srgbRed: 1.0, green: 0.62, blue: 0.04, alpha: 1.0)
+                    : NSColor(srgbRed: 0.19, green: 0.82, blue: 0.35, alpha: 1.0))
+
+            if snap.hasBattery {
+                let valStr = activePct >= 0.05 ? String(format: "-%.1f%%", activePct) : "0%"
+                items.append(BarMetricItem(
+                    shortLetter: "B",
+                    shortTitle: durShort,
+                    valueText: valStr,
+                    compactPair: "B\(valStr)",
+                    inlineText: "\(durShort) \(valStr)",
+                    ratio: max(0.0, min(1.0, Double(bPct) / 100.0)),
+                    color: bCol
+                ))
+            } else {
+                let wattsText = snap.systemPowerWatts >= 0 ? String(format: "%.0fW", snap.systemPowerWatts) : "--W"
+                items.append(BarMetricItem(
+                    shortLetter: "P",
+                    shortTitle: durShort,
+                    valueText: wattsText,
+                    compactPair: wattsText,
+                    inlineText: "\(durShort) \(wattsText)",
+                    ratio: max(0.05, min(1.0, snap.systemPowerWatts / 60.0)),
+                    color: bCol
+                ))
+            }
         }
 
         return items
@@ -1502,6 +1666,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             tempView.subtitle = "未读取到温度传感器"
         }
         tempView.needsDisplay = true
+
+        // 6. Screen-On Time & Power/Battery Consumption Card
+        let activeSec = showSessionPower ? powerStats.session.screenOnSeconds : powerStats.today.screenOnSeconds
+        let activePct = showSessionPower ? powerStats.session.usedPercent : powerStats.today.usedPercent
+        let activeWh  = showSessionPower ? powerStats.session.energyWh    : powerStats.today.energyWh
+        let durText   = Self.formatScreenDuration(activeSec)
+
+        powerView.title = "亮屏与耗电"
+        powerView.actionHint = showSessionPower ? "⇄ 计次" : "⇄ 今日"
+        if snap.hasBattery {
+            let usedStr = String(format: "耗 %.1f%%", activePct)
+            powerView.primaryValue = "\(durText) · \(usedStr)"
+            powerView.progress = Double(snap.batteryPercent) / 100.0
+            if !snap.isCharging && snap.batteryPercent < 12 {
+                powerView.accentColor = .systemRed
+            } else if !snap.isCharging && snap.batteryPercent < 22 {
+                powerView.accentColor = .systemOrange
+            } else {
+                powerView.accentColor = .systemGreen
+            }
+
+            var pParts: [String] = []
+            if snap.isCharging {
+                pParts.append("充电中⚡\(snap.batteryPercent)%")
+            } else if snap.isExternalPower {
+                pParts.append("外接电源⚡\(snap.batteryPercent)%")
+            } else {
+                pParts.append("电量 \(snap.batteryPercent)%")
+            }
+            if snap.systemPowerWatts > 0.05 {
+                pParts.append(String(format: "功耗 %.1fW", snap.systemPowerWatts))
+            }
+            if snap.systemPowerWatts < 0 { pParts.append("功耗不可用") }
+            pParts.append(String(format: "累计 %.1f Wh", activeWh))
+            powerView.subtitle = pParts.joined(separator: " · ")
+        } else {
+            powerView.primaryValue = String(format: "%@ · %.1f Wh", durText, activeWh)
+            powerView.progress = max(0.04, min(1.0, snap.systemPowerWatts / 60.0))
+            powerView.accentColor = .systemGreen
+            if snap.systemPowerWatts > 0.05 {
+                powerView.subtitle = String(format: "外接电源 · 实时整机 %.1fW · 累计耗能 %.1f Wh", snap.systemPowerWatts, activeWh)
+            } else {
+                powerView.subtitle = String(format: "功耗不可用 · 累计耗能 %.1f Wh", activeWh)
+            }
+        }
+        powerView.needsDisplay = true
     }
 
     // MARK: - Inline Interactive Control Handlers & Notch Safety
@@ -1575,6 +1785,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let prev = showTemp
         showTemp = chkTemp.isOn
         if showTemp { checkNotchAfterChange { self.showTemp = prev } }
+    }
+
+    @objc private func onTogglePower() {
+        let prev = showPower
+        showPower = chkPower.isOn
+        if showPower { checkNotchAfterChange { self.showPower = prev } }
     }
 
     @objc private func onChangeMode() {

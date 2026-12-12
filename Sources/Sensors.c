@@ -1,6 +1,8 @@
 #include "Bridge.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
 #include <mach/mach.h>
 #include <mach/processor_info.h>
 #include <mach/mach_host.h>
@@ -35,8 +37,9 @@ static uint64_t g_prevSys = 0;
 static uint64_t g_prevIdle = 0;
 static bool g_hasPrevCPU = false;
 
-// Cached GPU IOKit service entry
+// Cached GPU & Battery IOKit service entries
 static io_registry_entry_t g_gpuEntry = IO_OBJECT_NULL;
+static io_registry_entry_t g_batteryEntry = IO_OBJECT_NULL;
 
 // Cached HID temperature clients
 static IOHIDEventSystemClientRef g_hidClient = NULL;
@@ -147,6 +150,9 @@ void sensors_init(void) {
         IOObjectRelease(iter);
     }
 
+    // Cache AppleSmartBattery entry once
+    g_batteryEntry = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+
     init_hid_sensors();
 
     // Prime initial CPU ticks so the very first UI display has a baseline
@@ -158,6 +164,10 @@ void sensors_cleanup(void) {
     if (g_gpuEntry != IO_OBJECT_NULL) {
         IOObjectRelease(g_gpuEntry);
         g_gpuEntry = IO_OBJECT_NULL;
+    }
+    if (g_batteryEntry != IO_OBJECT_NULL) {
+        IOObjectRelease(g_batteryEntry);
+        g_batteryEntry = IO_OBJECT_NULL;
     }
     if (g_hidServices) {
         CFRelease(g_hidServices);
@@ -200,9 +210,26 @@ static int64_t dict_get_int64(CFDictionaryRef dict, CFStringRef key) {
     return 0;
 }
 
+static bool dict_get_bool(CFDictionaryRef dict, CFStringRef key) {
+    CFTypeRef val = CFDictionaryGetValue(dict, key);
+    if (!val) return false;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        return CFBooleanGetValue((CFBooleanRef)val);
+    }
+    if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int64_t num = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &num)) {
+            return num != 0;
+        }
+    }
+    return false;
+}
+
 void sensors_poll(SystemSnapshot *out, bool pollGPU, bool pollTemp) {
     if (!out) return;
     memset(out, 0, sizeof(SystemSnapshot));
+    out->rawCurrentmAh = -1;
+    out->systemPowerWatts = -1.0;
 
     strncpy(out->cpuBrand, g_cpuBrand, sizeof(out->cpuBrand) - 1);
     out->totalCores = g_totalCores;
@@ -292,6 +319,85 @@ void sensors_poll(SystemSnapshot *out, bool pollGPU, bool pollTemp) {
         }
         out->ssdTemp     = read_sensor_group(g_ssdSensors, g_ssdSensorCount, NULL);
         out->batteryTemp = read_sensor_group(g_batSensors, g_batSensorCount, NULL);
+    }
+
+    // 5. Battery & Power Telemetry via cached AppleSmartBattery + IOPowerSources
+    if (g_batteryEntry != IO_OBJECT_NULL) {
+        CFMutableDictionaryRef bProps = NULL;
+        if (IORegistryEntryCreateCFProperties(g_batteryEntry, &bProps, kCFAllocatorDefault, 0) == KERN_SUCCESS && bProps) {
+            out->hasBattery      = true;
+            out->isExternalPower = dict_get_bool(bProps, CFSTR("ExternalConnected"));
+            out->isCharging      = dict_get_bool(bProps, CFSTR("IsCharging"));
+            out->isFullyCharged  = dict_get_bool(bProps, CFSTR("FullyCharged"));
+
+            int64_t sbCur  = dict_get_int64(bProps, CFSTR("CurrentCapacity"));
+            int64_t sbMax  = dict_get_int64(bProps, CFSTR("MaxCapacity"));
+            int64_t rawCur = dict_get_int64(bProps, CFSTR("AppleRawCurrentCapacity"));
+            int64_t rawMax = dict_get_int64(bProps, CFSTR("AppleRawMaxCapacity"));
+            int64_t voltMV = dict_get_int64(bProps, CFSTR("Voltage"));
+            // Registry values may encode negative current as unsigned 32/64-bit integers.
+            CFTypeRef instant = CFDictionaryGetValue(bProps, CFSTR("InstantAmperage"));
+            int32_t ampMA = (int32_t)dict_get_int64(bProps,
+                instant ? CFSTR("InstantAmperage") : CFSTR("Amperage"));
+
+            if (sbCur >= 0 && sbMax > 0) {
+                int64_t pct = (sbCur * 100 + sbMax / 2) / sbMax;
+                out->batteryPercent = (int)(pct > 100 ? 100 : pct);
+            } else if (rawMax > 0 && rawCur >= 0) {
+                int pct = (int)((rawCur * 100 + rawMax / 2) / rawMax);
+                out->batteryPercent = pct > 100 ? 100 : pct;
+            }
+            out->rawCurrentmAh = (CFDictionaryContainsKey(bProps, CFSTR("AppleRawCurrentCapacity")) &&
+                                  rawCur >= 0 && rawCur <= INT32_MAX) ? (int)rawCur : -1;
+            out->rawMaxmAh     = (rawMax > 0 && rawMax <= INT32_MAX) ? (int)rawMax : 0;
+
+            if (voltMV > 0 && voltMV < 100000 && ampMA > -100000 && ampMA < 100000) {
+                // Discharge (>0 W) when ampMA < 0; Charge (<0 W) when ampMA > 0
+                out->batteryPowerWatts = ((double)voltMV * (double)(-ampMA)) / 1000000.0;
+            }
+
+            CFTypeRef ptdRef = CFDictionaryGetValue(bProps, CFSTR("PowerTelemetryData"));
+            if (ptdRef && CFGetTypeID(ptdRef) == CFDictionaryGetTypeID()) {
+                int64_t sysLoadMW = dict_get_int64((CFDictionaryRef)ptdRef, CFSTR("SystemLoad"));
+                if (CFDictionaryContainsKey((CFDictionaryRef)ptdRef, CFSTR("SystemLoad")) &&
+                    sysLoadMW >= 0 && sysLoadMW < 500000) {
+                    out->systemPowerWatts = (double)sysLoadMW / 1000.0;
+                }
+            }
+            if (out->systemPowerWatts < 0.0 && out->batteryPowerWatts > 0.0) {
+                out->systemPowerWatts = out->batteryPowerWatts;
+            }
+
+            CFRelease(bProps);
+        }
+    }
+
+    // Refine UI battery percentage with IOPowerSources (matches macOS menu bar battery % exactly)
+    CFTypeRef psBlob = IOPSCopyPowerSourcesInfo();
+    if (psBlob) {
+        CFArrayRef psList = IOPSCopyPowerSourcesList(psBlob);
+        if (psList) {
+            for (CFIndex i = 0; i < CFArrayGetCount(psList); i++) {
+                CFDictionaryRef psDesc = IOPSGetPowerSourceDescription(psBlob, CFArrayGetValueAtIndex(psList, i));
+                if (!psDesc) continue;
+                CFTypeRef type = CFDictionaryGetValue(psDesc, CFSTR(kIOPSTypeKey));
+                if (!type || !CFEqual(type, CFSTR(kIOPSInternalBatteryType))) continue;
+                if (!dict_get_bool(psDesc, CFSTR(kIOPSIsPresentKey))) continue;
+                out->hasBattery = true;
+                out->isCharging = dict_get_bool(psDesc, CFSTR(kIOPSIsChargingKey));
+                CFTypeRef state = CFDictionaryGetValue(psDesc, CFSTR(kIOPSPowerSourceStateKey));
+                out->isExternalPower = state && CFEqual(state, CFSTR(kIOPSACPowerValue));
+                int64_t uiCap = dict_get_int64(psDesc, CFSTR(kIOPSCurrentCapacityKey));
+                int64_t uiMax = dict_get_int64(psDesc, CFSTR(kIOPSMaxCapacityKey));
+                if (uiMax > 0 && uiCap >= 0) {
+                    int pct = (int)((uiCap * 100 + uiMax / 2) / uiMax);
+                    out->batteryPercent = (pct < 0) ? 0 : (pct > 100 ? 100 : pct);
+                }
+                break;
+            }
+        }
+        if (psList) CFRelease(psList);
+        CFRelease(psBlob);
     }
 }
 

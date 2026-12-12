@@ -36,6 +36,17 @@ typedef struct {
     double gpuTempAvg;
     double ssdTemp;
     double batteryTemp;
+
+    // Battery & Power telemetry
+    bool hasBattery;
+    bool isExternalPower;
+    bool isCharging;
+    bool isFullyCharged;
+    int batteryPercent;         // 0..100 (UI percentage)
+    int rawCurrentmAh;          // Coulomb counter current mAh; -1 if unavailable
+    int rawMaxmAh;              // Full charge capacity mAh
+    double systemPowerWatts;    // Real-time system load in Watts; -1 if unavailable
+    double batteryPowerWatts;   // Battery discharge (>0) or charge (<0) Watts
 } SystemSnapshot;
 
 #define MAX_TOP_RAM_APPS 20
