@@ -12,19 +12,16 @@ final class FlippedView: NSView {
 final class MetricCardView: NSView {
     var title: String = ""
     var actionHint: String? = nil
-    var secondaryActionHint: String? = nil
     var primaryValue: String = ""
     var subtitle: String = ""
     var progress: Double = 0.0
     var accentColor: NSColor = .systemBlue
     var onClick: (() -> Void)? = nil
-    var onSecondaryClick: (() -> Void)? = nil
     var separatesActions = false
-    private var secondaryHitRect: NSRect = .zero
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        if onClick != nil || onSecondaryClick != nil {
+        if onClick != nil {
             addCursorRect(bounds, cursor: .pointingHand)
         }
     }
@@ -32,10 +29,6 @@ final class MetricCardView: NSView {
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
-            if secondaryActionHint != nil, let onSec = onSecondaryClick, secondaryHitRect.contains(pt) {
-                onSec()
-                return
-            }
             if let onClick = onClick {
                 onClick()
                 return
@@ -58,27 +51,13 @@ final class MetricCardView: NSView {
         titleStr.draw(at: NSPoint(x: padX, y: separatesActions ? 62 : 41), withAttributes: titleAttrs)
 
         // Optional interactive action badges next to title
-        var nextBadgeX = separatesActions ? padX : padX + titleSz.width + 8.0
+        let nextBadgeX = separatesActions ? padX : padX + titleSz.width + 8.0
         if let hint = actionHint {
             let hintAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
                 .foregroundColor: NSColor.controlAccentColor
             ]
-            let hSz = (hint as NSString).size(withAttributes: hintAttrs)
             (hint as NSString).draw(at: NSPoint(x: nextBadgeX, y: 42.5), withAttributes: hintAttrs)
-            nextBadgeX += hSz.width + 9.0
-        }
-
-        if let secHint = secondaryActionHint {
-            let secAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
-                .foregroundColor: NSColor.secondaryLabelColor
-            ]
-            let sSz = (secHint as NSString).size(withAttributes: secAttrs)
-            (secHint as NSString).draw(at: NSPoint(x: nextBadgeX, y: 42.5), withAttributes: secAttrs)
-            secondaryHitRect = NSRect(x: nextBadgeX - 4.0, y: 36.0, width: sSz.width + 8.0, height: 24.0)
-        } else {
-            secondaryHitRect = .zero
         }
 
         // 2. Primary Value (Top-Right, 14pt Bold Monospaced)
@@ -884,7 +863,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var isScreenAsleep = false
     private var tickCounter = 0
 
-    private var powerStats: PowerStats!
+    private var systemBatteryUsage: SystemBatteryUsage?
+    private var isHistoryLoading = false
+    private var lastHistoryRead = Date.distantPast
+    private let historyQueue = DispatchQueue(label: "LiteMon.batteryHistory", qos: .utility)
 
     private var diskTotalBytes: UInt64 = 0
     private var diskAvailBytes: UInt64 = 0
@@ -896,13 +878,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var showROM: Bool        { didSet { defaults.set(showROM, forKey: "showROM"); refreshNow() } }
     private var showTemp: Bool       { didSet { defaults.set(showTemp, forKey: "showTemp"); refreshNow() } }
     private var showPower: Bool      { didSet { defaults.set(showPower, forKey: "showPower"); refreshNow() } }
-    private var showSessionPower: Bool {
-        didSet {
-            defaults.set(showSessionPower, forKey: "showSessionPower")
-            powerView.actionHint = showSessionPower ? "⇄ 计次" : "⇄ 今日"
-            refreshNow()
-        }
-    }
     private var graphMode: GraphMode { didSet { defaults.set(graphMode.rawValue, forKey: "graphMode"); refreshNow() } }
     private var showPercent: Bool    { didSet { defaults.set(showPercent, forKey: "showPercent"); refreshNow() } }
     private var compactRows: Bool    { didSet { defaults.set(compactRows, forKey: "compactRows"); refreshNow() } }
@@ -928,7 +903,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "showROM": false,
             "showTemp": true,
             "showPower": false,
-            "showSessionPower": false,
             "graphMode": GraphMode.bar.rawValue,
             "showPercent": true,
             "compactRows": false,
@@ -942,7 +916,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         showROM          = defaults.bool(forKey: "showROM")
         showTemp         = defaults.bool(forKey: "showTemp")
         showPower        = defaults.bool(forKey: "showPower")
-        showSessionPower = defaults.bool(forKey: "showSessionPower")
         graphMode        = GraphMode(rawValue: defaults.integer(forKey: "graphMode")) ?? .bar
         showPercent      = defaults.bool(forKey: "showPercent")
         compactRows      = defaults.bool(forKey: "compactRows")
@@ -951,7 +924,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let savedInterval = defaults.double(forKey: "intervalSec")
         intervalSec = (savedInterval >= 1.0) ? savedInterval : 2.0
         super.init()
-        powerStats = PowerStats(defaults: defaults)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1000,8 +972,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        flushScreenOnDelta(with: nil)
-        savePowerStats()
         removeGlobalClickMonitor()
         timer?.invalidate()
         sensors_cleanup()
@@ -1018,10 +988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func onScreensSleep() {
         guard !isScreenAsleep else { return }
-        flushScreenOnDelta(with: nil)
         isScreenAsleep = true
-        powerStats.breakInterval()
-        savePowerStats()
         timer?.invalidate()
         timer = nil
     }
@@ -1030,32 +997,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // A system dark wake does not necessarily wake any display.
         guard isScreenAsleep, Self.hasAwakeDisplay() else { return }
         isScreenAsleep = false
-        powerStats.breakInterval()
         refreshNow()
         restartTimer()
     }
 
-    // MARK: - Screen-On Time & Battery/Energy Persistence
+    // MARK: - System Battery Usage History
 
-    private func savePowerStats() {
-        powerStats.save(to: defaults)
-    }
-
-    private func flushScreenOnDelta(with snap: SystemSnapshot?) {
-        let sample = snap.map {
-            PowerSample(onBattery: $0.hasBattery && !$0.isExternalPower && !$0.isCharging,
-                        percent: Int($0.batteryPercent), currentMAh: Int($0.rawCurrentmAh),
-                        fullMAh: Int($0.rawMaxmAh), watts: $0.systemPowerWatts)
+    private func refreshSystemBatteryHistory() {
+        guard !isHistoryLoading, Date().timeIntervalSince(lastHistoryRead) >= 60 else { return }
+        isHistoryLoading = true
+        lastHistoryRead = Date()
+        historyQueue.async { [weak self] in
+            let usage = SystemBatteryHistory.read()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.systemBatteryUsage = usage
+                self.isHistoryLoading = false
+                if !self.isScreenAsleep { self.refreshNow() }
+            }
         }
-        powerStats.record(sample, now: Date(), uptime: ProcessInfo.processInfo.systemUptime,
-                          screenOn: !isScreenAsleep, maxGap: max(8, intervalSec * 3.5))
     }
 
-    private func resetCurrentPowerScope() {
-        refreshNow()
-        powerStats.reset(session: showSessionPower)
-        savePowerStats()
-        refreshNow()
+    private func openBatterySettings() {
+        popover.performClose(nil)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.battery") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private static func formatScreenDuration(_ seconds: Double) -> String {
@@ -1173,13 +1140,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         powerView.frame = NSRect(x: 0, y: 132, width: w, height: 86)
         powerView.separatesActions = true
-        powerView.actionHint = showSessionPower ? "⇄ 计次" : "⇄ 今日"
-        powerView.secondaryActionHint = "↺ 重置"
+        powerView.actionHint = "查看系统电池统计 ↗"
+        powerView.toolTip = "读取系统设置中电池的每日统计；更新时间由系统提供。"
         powerView.onClick = { [weak self] in
-            self?.showSessionPower.toggle()
-        }
-        powerView.onSecondaryClick = { [weak self] in
-            self?.resetCurrentPowerScope()
+            self?.openBatterySettings()
         }
         bottomContainer.addSubview(powerView)
         bottomContainer.addSubview(makeSeparator(y: 218, width: w, inset: 14))
@@ -1296,6 +1260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func openPopover() {
         guard let btn = statusItem.button else { return }
         tipLabel.stringValue = ""
+        lastHistoryRead = .distantPast
         pollDiskSpace()
         syncControls()
         NSApp.activate(ignoringOtherApps: true)
@@ -1310,7 +1275,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        savePowerStats()
         removeGlobalClickMonitor()
     }
 
@@ -1340,9 +1304,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             pollDiskSpace()
         }
         refreshNow()
-        if tickCounter % 30 == 0 {
-            savePowerStats()
-        }
     }
 
     private func pollDiskSpace() {
@@ -1444,7 +1405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let needGPU  = isOpen || showGPU
             let needTemp = isOpen || showTemp
             sensors_poll(&snap, needGPU, needTemp)
-            flushScreenOnDelta(with: snap)
+            refreshSystemBatteryHistory()
 
             updateStatusBar(with: snap)
 
@@ -1530,9 +1491,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             ))
         }
         if showPower {
-            let activeSec = showSessionPower ? powerStats.session.screenOnSeconds : powerStats.today.screenOnSeconds
-            let activePct = showSessionPower ? powerStats.session.usedPercent : powerStats.today.usedPercent
-            let durShort  = Self.formatCompactScreenDuration(activeSec)
+            let todayUsage = systemBatteryUsage.flatMap { Calendar.current.isDateInToday($0.updatedAt) ? $0 : nil }
+            let durShort = todayUsage?.screenOnSeconds.map(Self.formatCompactScreenDuration) ?? "--"
             let bPct      = snap.hasBattery ? snap.batteryPercent : 100
             let bCol: NSColor = (!snap.isCharging && bPct < 15)
                 ? NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1.0)
@@ -1541,7 +1501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     : NSColor(srgbRed: 0.19, green: 0.82, blue: 0.35, alpha: 1.0))
 
             if snap.hasBattery {
-                let valStr = activePct >= 0.05 ? String(format: "-%.1f%%", activePct) : "0%"
+                let valStr = todayUsage?.usedPercent.map { String(format: "-%.0f%%", $0) } ?? "--%"
                 items.append(BarMetricItem(
                     shortLetter: "B",
                     shortTitle: durShort,
@@ -1667,50 +1627,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         tempView.needsDisplay = true
 
-        // 6. Screen-On Time & Power/Battery Consumption Card
-        let activeSec = showSessionPower ? powerStats.session.screenOnSeconds : powerStats.today.screenOnSeconds
-        let activePct = showSessionPower ? powerStats.session.usedPercent : powerStats.today.usedPercent
-        let activeWh  = showSessionPower ? powerStats.session.energyWh    : powerStats.today.energyWh
-        let durText   = Self.formatScreenDuration(activeSec)
-
+        // 6. Daily usage from System Settings, including history before LiteMon launched.
+        let usage = systemBatteryUsage
+        let duration = usage?.screenOnSeconds.map(Self.formatScreenDuration) ?? "--"
+        let drain = usage?.usedPercent.map { String(format: "耗 %.0f%%", $0) } ?? "耗 --%"
         powerView.title = "亮屏与耗电"
-        powerView.actionHint = showSessionPower ? "⇄ 计次" : "⇄ 今日"
-        if snap.hasBattery {
-            let usedStr = String(format: "耗 %.1f%%", activePct)
-            powerView.primaryValue = "\(durText) · \(usedStr)"
-            powerView.progress = Double(snap.batteryPercent) / 100.0
-            if !snap.isCharging && snap.batteryPercent < 12 {
-                powerView.accentColor = .systemRed
-            } else if !snap.isCharging && snap.batteryPercent < 22 {
-                powerView.accentColor = .systemOrange
-            } else {
-                powerView.accentColor = .systemGreen
-            }
-
-            var pParts: [String] = []
-            if snap.isCharging {
-                pParts.append("充电中⚡\(snap.batteryPercent)%")
-            } else if snap.isExternalPower {
-                pParts.append("外接电源⚡\(snap.batteryPercent)%")
-            } else {
-                pParts.append("电量 \(snap.batteryPercent)%")
-            }
-            if snap.systemPowerWatts > 0.05 {
-                pParts.append(String(format: "功耗 %.1fW", snap.systemPowerWatts))
-            }
-            if snap.systemPowerWatts < 0 { pParts.append("功耗不可用") }
-            pParts.append(String(format: "累计 %.1f Wh", activeWh))
-            powerView.subtitle = pParts.joined(separator: " · ")
+        powerView.primaryValue = "\(duration) · \(drain)"
+        powerView.progress = snap.hasBattery ? Double(snap.batteryPercent) / 100 : 0
+        powerView.accentColor = snap.hasBattery && snap.batteryPercent < 20 ? .systemOrange : .systemGreen
+        if let usage = usage {
+            let formatter = DateFormatter()
+            formatter.dateFormat = Calendar.current.isDateInToday(usage.updatedAt) ? "HH:mm" : "MM/dd HH:mm"
+            let scope = Calendar.current.isDateInToday(usage.updatedAt) ? "今日系统统计" : "历史系统统计"
+            powerView.actionHint = "\(scope) ↗ · 更新 \(formatter.string(from: usage.updatedAt))"
         } else {
-            powerView.primaryValue = String(format: "%@ · %.1f Wh", durText, activeWh)
-            powerView.progress = max(0.04, min(1.0, snap.systemPowerWatts / 60.0))
-            powerView.accentColor = .systemGreen
-            if snap.systemPowerWatts > 0.05 {
-                powerView.subtitle = String(format: "外接电源 · 实时整机 %.1fW · 累计耗能 %.1f Wh", snap.systemPowerWatts, activeWh)
-            } else {
-                powerView.subtitle = String(format: "功耗不可用 · 累计耗能 %.1f Wh", activeWh)
-            }
+            powerView.actionHint = "暂无系统统计 · 查看电池设置 ↗"
         }
+        var details: [String] = []
+        if snap.hasBattery {
+            let state = snap.isCharging ? "充电中" : (snap.isExternalPower ? "外接电源" : "剩余电量")
+            details.append("\(state) \(snap.batteryPercent)%")
+        }
+        if snap.systemPowerWatts >= 0 {
+            details.append(String(format: "实时功耗 %.1fW", snap.systemPowerWatts))
+        }
+        powerView.subtitle = details.isEmpty ? "点击查看系统电池统计" : details.joined(separator: " · ")
         powerView.needsDisplay = true
     }
 

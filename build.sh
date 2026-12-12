@@ -18,7 +18,7 @@ clang -Os -Wall -Wextra \
 echo "[2/3] Compiling AppKit UI & linking LiteMon (-Osize)..."
 swiftc -Osize -whole-module-optimization \
     -import-objc-header Sources/Bridge.h \
-    Sources/main.swift Sources/PowerStats.swift \
+    Sources/main.swift Sources/SystemBatteryHistory.swift \
     "$BUILD_TMP/Sensors.o" \
     -framework Cocoa \
     -framework IOKit \

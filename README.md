@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>极致轻量、零第三方依赖的 Apple Silicon macOS 原生菜单栏性能监控工具</strong><br/>
-  Ultra-lightweight native macOS menu bar system monitor for Apple Silicon (~210 KB binary, zero dependencies, no <code>sudo</code> required).
+  Ultra-lightweight native macOS menu bar system monitor for Apple Silicon (~200 KB binary, zero dependencies, no <code>sudo</code> required).
 </p>
 
 ---
@@ -19,14 +19,14 @@
   - **RAM（统一内存）**：与系统「活动监视器」完全一致的物理内存算法（应用 + 联动 + 压缩），并内置**可折叠的应用物理内存占用排行榜**（自动将多进程浏览器 / IDE 的子进程合并归类）
   - **ROM（内置磁盘）**：APFS 数据卷已用 / 总容量与重要可用空间（与 macOS「系统设置 → 储存空间」一致）
   - **温度传感器**：通过 `IOHIDEventSystemClient` 直接读取 SoC / CPU 平均与峰值温度、GPU 温度、SSD (NAND) 温度及电池温度
-  - **亮屏时间与耗电统计**：累计应用运行期间的亮屏时长（合盖/息屏自动暂停）、亮屏期间消耗的电池百分比（优先读取 `mAh`，显示到 `0.1%`，充电不倒扣），并按采样功耗估算亮屏期间耗能（`Wh`）；传感器可用时显示整机实时功耗（`W`）；支持 **「今日统计（0 点自动清零）」** 与 **「计次统计（跨重启持久化 + 一键重置）」** 双模式切换
+  - **系统亮屏与耗电统计**：读取 macOS「系统设置 → 电池」的每日历史数据，显示当日亮屏时长与耗电百分比；应用启动前的记录也可查看，并显示系统数据更新时间。支持一键打开电池设置，另可查看整机实时功耗（`W`）
 - **高度可定制的状态栏视图**：
   - 自由勾选状态栏要展示的指标组合（`CPU` / `GPU` / `RAM` / `ROM` / `温度` / `续航`）
   - 支持 **柱形图**、**圆环图**、**纯文字** 三种样式实时切换，可选**同时显示百分比数值**与**彩色负载变色**
   - **刘海屏防遮挡保护**：支持「单排大尺寸」与「双排紧凑」排版，触碰 MacBook Pro 刘海边缘时自动降级保护，防止图标被系统吞没
 - **苹果控制中心质感 & 极致低开销**：
   - 纯 C 底层采集（Mach / IOKit / IOHID / libproc）+ 原生 `AppKit` `NSPopover` 驻留面板（修改设置不关闭菜单），不使用 SwiftUI 或 Electron
-  - 编译裁剪后主程序仅 **~210 KB**；启动时一次性缓存硬件句柄；弹窗收起时不执行进程扫描与多余视图重绘；显示器休眠 / 合盖时自动暂停轮询（`0.0%` CPU）
+  - 编译裁剪后主程序仅 **~200 KB**；启动时一次性缓存硬件句柄；弹窗收起时不执行进程扫描与多余视图重绘；显示器休眠 / 合盖时自动暂停轮询（`0.0%` CPU）
 
 ## 💻 系统要求 | Requirements
 
@@ -58,16 +58,18 @@ open /Applications/LiteMon.app
 
 ### 亮屏与耗电统计
 
-打开菜单栏面板，在「亮屏与耗电」卡片点击「今日 / 计次」切换范围，点击「重置」清零当前范围；勾选「续航」可在菜单栏展示。统计仅覆盖 LiteMon 运行期间，退出后不追溯补算；息屏期间的电量变化不会计入亮屏耗电。今日统计按本机时区跨午夜清零，计次统计保存到本机，重启后继续累计。
+打开菜单栏面板，在「亮屏与耗电」卡片查看 macOS 记录的今日亮屏时长和耗电百分比；勾选「续航」可在菜单栏展示。点击卡片可打开「系统设置 → 电池」。历史由 macOS 维护，退出或重启 LiteMon 不会清空或中断系统记录。
 
-电量消耗与耗能均为采样估算值，`0.1%` 是显示分辨率。无原始容量读数时回退到系统整数百分比；功耗传感器不可用时会提示「功耗不可用」，该时段不累计 Wh。
+系统历史按批次更新，卡片标注实际数据更新时间。优先查询系统电池设置使用的 PowerLog 服务；不可用时读取系统已生成的带时间戳缓存。若缓存属于过去日期，会明确标注为历史统计，菜单栏的今日指标显示 `--`；权限不足、缓存缺失或系统格式不兼容时显示「暂无系统统计」。不补算、自行累计或清零系统历史。
 
-运行统计逻辑回归测试：`./Tests/run.sh`。
+系统历史接口属于 macOS 私有接口，后续系统版本可能改变可用性；实时电量与功耗仍通过 IOKit 读取。
+
+运行解析回归测试：`./Tests/run.sh`；同时读取本机系统数据：`./Tests/run.sh --system`。
 
 ## 📁 目录结构 | Project Structure
 
 - `Sources/Bridge.h` & `Sources/Sensors.c` — C 语言底层硬件、温度与进程物理内存采集模块
-- `Sources/PowerStats.swift` — 亮屏计时、耗电估算与持久化统计
+- `Sources/SystemBatteryHistory.swift` — 系统电池历史查询与每日数据解析
 - `Sources/main.swift` — 原生 AppKit 状态栏矢量绘制与驻留控制面板界面
 - `Scripts/make_icon.swift` — 纯 CoreGraphics 矢量绘制生成多分辨率 `AppIcon.icns` 的构建脚本
 - `Resources/Info.plist` & `Resources/AppIcon.icns` — 应用包配置与图标资源
